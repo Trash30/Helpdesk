@@ -147,7 +147,7 @@ const FRENCH_MONTHS: Record<string, number> = {
   janvier: 0, fevrier: 1, 'f\u00e9vrier': 1, mars: 2, avril: 3,
   mai: 4, juin: 5, juillet: 6, aout: 7, 'ao\u00fbt': 7,
   septembre: 8, octobre: 9, novembre: 10, decembre: 11, 'd\u00e9cembre': 11,
-  jan: 0, fev: 1, 'f\u00e9v': 1, mar: 2, avr: 3,
+  jan: 0, janv: 0, fev: 1, 'f\u00e9v': 1, fevr: 1, juill: 6, mar: 2, avr: 3,
   jui: 5, juil: 6, jul: 6, aou: 7, 'ao\u00fb': 7, sep: 8, sept: 8, oct: 9, nov: 10, dec: 11, 'd\u00e9c': 11,
 };
 
@@ -205,7 +205,8 @@ function createClient(): AxiosInstance {
 
 /**
  * Parses "jeudi 02 avril" (no year) + "21h00" into an ISO date string.
- * Infers the year: current year, or next year if the date is > 4 months past.
+ * Infers the year: the one that puts the date closest to today, so that both
+ * "05 janvier" seen in December and "28 décembre" seen in January are correct.
  */
 function parseLNRDate(rawDate: string, rawTime: string): string {
   const dateMatch = rawDate.toLowerCase().match(/(\d{1,2})\s+([a-zéùûôàèîïœæ]+)/);
@@ -223,12 +224,11 @@ function parseLNRDate(rawDate: string, rawTime: string): string {
   }
 
   const now = new Date();
-  let year = now.getFullYear();
-  const candidate = new Date(year, month, day);
-  // If candidate is more than 4 months in the past, assume next year
-  if (candidate.getTime() < now.getTime() - 4 * 30 * 24 * 60 * 60 * 1000) {
-    year++;
-  }
+  const distance = (y: number) => Math.abs(new Date(y, month, day).getTime() - now.getTime());
+  const thisYear = now.getFullYear();
+  const year = [thisYear - 1, thisYear, thisYear + 1].reduce((best, y) =>
+    distance(y) < distance(best) ? y : best
+  );
 
   const timeMatch = rawTime.match(/(\d{1,2})h(\d{2})/);
   // Une fois le match joué, la page LNR/LNH n'affiche plus l'heure (remplacée par le score).
@@ -518,7 +518,9 @@ async function scrapeLNH(): Promise<Match[]> {
 
 // ─── EPCR Scraper (Nuxt SSR payload) ────────────────────────────────────────
 
-// French clubs competing in the Champions Cup — names as returned by the EPCR API
+// French clubs that may play in the Champions or Challenge Cup — names as returned
+// by the EPCR API, which gives no country field. All Top 14 and Pro D2 clubs are
+// listed so that a promoted or invited club (ex: Vannes) is never silently dropped.
 const FRENCH_EPCR_CLUBS = [
   'Toulouse', 'Stade Toulousain',
   'La Rochelle', 'Stade Rochelais',
@@ -530,6 +532,9 @@ const FRENCH_EPCR_CLUBS = [
   'Pau', 'Section Paloise',
   'Racing', 'Stade Français', 'Lyon', 'LOU Rugby',
   'Montpellier', 'Perpignan', 'USAP',
+  'Vannes', 'Montauban', 'Grenoble', 'Oyonnax', 'Brive', 'Provence Rugby',
+  'Béziers', 'Nevers', 'Biarritz', 'Colomiers', 'Aurillac', 'Angoulême',
+  'Valence Romans', 'Nissa', 'Narbonn', 'Agen', 'Dax', 'Mont-de-Marsan', 'Carcassonne',
 ];
 
 function normalize(s: string): string {
@@ -861,7 +866,9 @@ async function scrapeLeMansSeries(cfg: LeMansSeriesConfig): Promise<Match[]> {
         const ld = jsonLd as ElmsJsonLd;
         const eventName = ld.name || slug;
         const locationName = ld.location?.name;
-        const subEvents = ld.subEvent || [];
+        // Les manches futures listent leurs sessions avec startDate = null tant que
+        // l'horaire n'est pas publie : on les ignore au lieu de faire planter la manche.
+        const subEvents = (ld.subEvent || []).filter((se) => se.startDate);
 
         const matches: Match[] = [];
 
@@ -1092,9 +1099,11 @@ async function fetchFisRaceTime(raceId: string, sectorCode: string): Promise<str
  * freestyle, snowboard…), seuls l'URL et le mapping des disciplines changent.
  *
  * Particularités du flux FIS :
- *  - DTSTART;VALUE=DATE:YYYYMMDD → date pure, sans heure. L'horaire éventuel
- *    est lu sur la page de l'épreuve (raceid) via fetchFisRaceTime() ; il reste
- *    vide tant que la FIS ne l'a pas publié.
+ *  - DTSTART existe sous deux formes :
+ *      DTSTART:YYYYMMDDTHHMMSSZ       → horaire publié (UTC)
+ *      DTSTART;VALUE=DATE:YYYYMMDD    → date pure, sans heure. L'horaire éventuel
+ *    est alors lu sur la page de l'épreuve (raceid) via fetchFisRaceTime() ; il
+ *    reste vide tant que la FIS ne l'a pas publié.
  *  - SUMMARY : "{Ville} ({PAYS_3}) - {Secteur} World Cup".
  *  - DESCRIPTION : contient "Gender: Men|Women" et "Event: {libellé}". Le
  *    libellé est le seul marqueur fiable pour identifier la discipline (la FIS
@@ -1113,14 +1122,17 @@ async function scrapeFisIcalFeed(opts: FisIcalScrapeOptions): Promise<Match[]> {
     const eventBlocks = ical.match(/BEGIN:VEVENT[\s\S]*?END:VEVENT/g) || [];
 
     for (const block of eventBlocks) {
-      // Date pure : DTSTART;VALUE=DATE:20261208
-      const dtMatch = block.match(/DTSTART;VALUE=DATE:(\d{4})(\d{2})(\d{2})/);
+      // "DTSTART:20261208T111500Z" ou "DTSTART;VALUE=DATE:20261208"
+      const dtMatch = block.match(/DTSTART(?:;VALUE=DATE)?:(\d{4})(\d{2})(\d{2})(?:T(\d{2})(\d{2})\d{2}Z)?/);
       if (!dtMatch) continue;
       const year = parseInt(dtMatch[1], 10);
       const month = parseInt(dtMatch[2], 10); // 1-12
       const day = parseInt(dtMatch[3], 10);
-      // Minuit local : l'épreuve n'a pas d'horaire publié
-      const date = new Date(year, month - 1, day);
+      const hasTime = dtMatch[4] !== undefined;
+      // Sans horaire publié : minuit local
+      const date = hasTime
+        ? new Date(Date.UTC(year, month - 1, day, Number(dtMatch[4]), Number(dtMatch[5])))
+        : new Date(year, month - 1, day);
       if (isNaN(date.getTime())) continue;
 
       const isoDate = date.toISOString();
@@ -1159,7 +1171,9 @@ async function scrapeFisIcalFeed(opts: FisIcalScrapeOptions): Promise<Match[]> {
         homeTeam: city,
         awayTeam: isQualification ? 'Qualification' : 'Finale',
         date: isoDate,
-        time: '',
+        time: hasTime
+          ? date.toLocaleTimeString('fr-FR', { hour: '2-digit', minute: '2-digit', timeZone: 'Europe/Paris' })
+          : '',
         venue: city,
         country,
         discipline,
@@ -1171,7 +1185,9 @@ async function scrapeFisIcalFeed(opts: FisIcalScrapeOptions): Promise<Match[]> {
     // Horaires : une requête par épreuve de la semaine, en tolérant les échecs.
     const sectorCode = opts.url.match(/sectorcode=([A-Z]+)/)?.[1] ?? '';
     const times = await Promise.allSettled(
-      raceIds.map((id) => (id && sectorCode ? fetchFisRaceTime(id, sectorCode) : Promise.resolve(''))),
+      raceIds.map((id, i) =>
+        !matches[i].time && id && sectorCode ? fetchFisRaceTime(id, sectorCode) : Promise.resolve(matches[i].time),
+      ),
     );
     times.forEach((r, i) => {
       if (r.status === 'fulfilled') matches[i].time = r.value;
